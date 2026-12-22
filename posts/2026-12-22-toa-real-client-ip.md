@@ -157,10 +157,102 @@ int borrow_and_query(pid_t pid, int target_fd, struct toa_nat64_peer *out) {
 
 实现效果等价于"netstat + TOA 翻译"二合一，输入输出对接 `ss -tnp` 就很好用。
 
-如果需要全机批量导出、且内核较老没有 pidfd_getfd，还有一条更重的路：自己写伴生内核模块，
-用 kprobe trick 拿到 `kallsyms_lookup_name` 定位 TOA 模块的 hash 表符号，直接遍历导出
-（或给 toa 打个 `/proc/net/toa` 出口重新编译）。能看全系统，但要跟随内核版本维护，一般
-用不上。
+不过 `pidfd_getfd` 要求内核 5.6+，内核比较老的环境这条路走不通——但远不是死路，见下一节。
+
+## 老内核怎么办：动态探针与伴生模块
+
+老内核反而有一个优势：5.7 之前 `kallsyms_lookup_name` 是导出给模块用的符号，定位 TOA
+内部数据结构不需要任何黑科技。下面按改动成本从低到高给几条路，核心思想都一样——
+**临时注入探针或伴生代码，让内核把 TOA hash 表（或翻译事件）暴露出来**，业务程序照旧不动。
+
+### 路线 1：ftrace kprobe / perf probe——零编译的临时观测
+
+Linux 自带动态探针，不写一行内核代码就能 hook 任意内核符号（FreeBSD/macOS 上同类能力叫
+dtrace，Linux 上的对应物就是 kprobe 系工具）：
+
+```bash
+# 1. 找到 toa 模块暴露的符号（hook 函数、hash 表、锁都在这里）
+grep toa /proc/kallsyms
+
+# 2. 用 ftrace 注册 kprobe 事件（kprobe_events 从 3.x 内核就有）
+cd /sys/kernel/debug/tracing
+echo 'p:toa_q toa_getpeername' > kprobe_events
+echo 1 > events/kprobes/toa_q/enable
+
+# 3. 让客户端发起连接，看事件流
+cat trace_pipe
+```
+
+kprobe 事件的语法支持取内存（如 `+0(%di)`），可以把被翻译的 sockaddr 字段抓出来；用
+perf probe 更顺手：
+
+```bash
+perf probe -a 'toa_getpeername'
+perf record -e probe:toa_getpeername -aR -- sleep 10
+perf script   # 每一次地址翻译的调用栈与参数
+```
+
+- 优点：零编译、零重启，用完 `echo - > kprobe_events` 即摘除，完全临时；
+- 局限：这是**事件流**——只能看到"翻译正在发生"的连接，拿不到存量连接的全表快照；hook
+  点与变量偏移依赖手头 toa.ko 的具体实现，需对照源码调整。
+
+### 路线 2：SystemTap——脚本语言遍历全表
+
+要全表快照又不想编译模块时，SystemTap 可以在内核态脚本里直接访问 toa.ko 的全局变量，
+遍历打印后退出。SystemTap 的内核兼容性比 eBPF 老得多，老机器上正好合适：
+
+```stap
+# 示意：遍历 toa 模块 hash 表，打印 NAT四元组 ↔ CIP:cport
+probe begin {
+    tbl = @var("toa.ko", "<hash表符号>")
+    /* 按桶遍历，按 toa 节点结构取 cip/cport，printf 输出 */
+    exit()
+}
+```
+
+表头符号名和节点结构以你实际使用的 toa.ko 源码为准（同样从 `/proc/kallsyms` 确认运行时
+地址）。代价是需要内核 debuginfo 或依赖导出符号；较新内核上同类思路可换 BCC/bpftrace。
+
+### 路线 3：伴生内核模块 + /proc/net/toa——最稳的全表出口
+
+打算长期用的话，值得写一个几十行的伴生模块（业务和 toa.ko 本身都不改）：
+
+- 初始化时用 `kallsyms_lookup_name("toa的hash表符号")` 拿到表地址（老内核该符号导出，
+  直接可用）；
+- 注册一个 `/proc/net/toa_table`，用 seq_file 遍历打印：NAT 后四元组 ↔ 真实 CIP:cport；
+- 并发安全：遍历时复用 toa 自身的锁（读侧用 RCU 还是自旋锁以 toa 实现为准）。
+
+之后 `cat /proc/net/toa_table` 就是一份随时可看的全表快照，独立于任何进程存活。维护
+成本是跟随内核版本和 toa 源码演进，适合有基建能力的团队。
+
+### 路线 4：ptrace 调用注入（gdb）——任何内核都行的用户态兜底
+
+连探针和模块条件都没有时，还有一条完全用户态的兜底：gdb attach 到业务进程，在**它的
+上下文里**调用 `getsockopt(TOA_SO_GET_LOOKUP)`，用完 detach：
+
+```bash
+gdb -p <pid> -batch \
+  -ex 'set $buf = (void*)malloc(64)' \          # 在目标进程里分配返回缓冲区
+  -ex "call (int)getsockopt(<fd>, 0, <TOA_SO_GET_LOOKUP的数值>, $buf, &$len)" \
+  -ex 'x/64xb $buf' \
+  -ex detach
+```
+
+fd 号用目标进程自己的（从 `/proc/<pid>/fd` 里查），调用发生在目标进程上下文，**不需要
+借 fd**，所以任何内核都能用。注意事项：
+
+- attach 期间目标进程会短暂停住，延迟敏感的线上服务要挑低峰期、快进快出；
+- 多线程程序里 gdb call 有一定风险，先在测试环境演练；
+- 适合临时排查几个连接，不适合常驻监控。
+
+### 怎么选
+
+| 场景 | 推荐路线 |
+|---|---|
+| 内核 ≥5.6，日常独立查询 | pidfd_getfd + getsockopt（上一节） |
+| 内核较老，看"正在发生"的翻译事件 | ftrace kprobe / perf probe |
+| 内核较老，要全表快照 | SystemTap，或伴生模块 + /proc 出口 |
+| 什么条件都没有，临时查几个连接 | gdb 调用注入 |
 
 ## 验证清单
 
@@ -177,4 +269,6 @@ int borrow_and_query(pid_t pid, int target_fd, struct toa_nat64_peer *out) {
 - 应用零改造是它最大的优点，Go 的 `r.RemoteAddr` 天然受益；
 - netstat/ss 看到的仍是 NAT 后地址，按 IP 排查要去 LB 侧或用独立工具；
 - `pidfd_getfd` + TOA getsockopt 可以拼出一个不改业务代码的独立真实 IP 查看器，几十行
-  代码解决一个看似无解的观测需求。
+  代码解决一个看似无解的观测需求；
+- 老内核没有 pidfd_getfd 也不是死路：kprobe/perf 零编译看翻译事件，SystemTap 或伴生
+  模块遍历全表，gdb 调用注入是任何内核都能用的用户态兜底。
